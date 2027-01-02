@@ -33,6 +33,8 @@ from .coordinator import (
 )
 from .entity import JustNimbusEntity
 
+PARALLEL_UPDATES = 0
+
 
 @dataclass(frozen=True, kw_only=True)
 class JustNimbusSensorEntityDescription[_DataT: JustNimbusModelData](
