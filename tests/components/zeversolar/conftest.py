@@ -1,7 +1,7 @@
 """Define mocks and test objects."""
 
 from collections.abc import AsyncGenerator, Generator
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
@@ -45,8 +45,20 @@ def zeversolar_data() -> ZeverSolarData:
 
 
 @pytest.fixture
-def mock_zeversolar_client(zeversolar_data: ZeverSolarData) -> Generator[MagicMock]:
-    """Mock the ZeverSolar client."""
+def mock_setup_entry() -> Generator[AsyncMock]:
+    """Override async_setup_entry."""
+    with patch(
+        "homeassistant.components.zeversolar.async_setup_entry",
+        return_value=True,
+    ) as mock_setup_entry:
+        yield mock_setup_entry
+
+
+@pytest.fixture
+def mock_zeversolar_client_class(
+    zeversolar_data: ZeverSolarData,
+) -> Generator[MagicMock]:
+    """Mock the ZeverSolarClient class."""
     with (
         patch(
             "homeassistant.components.zeversolar.coordinator.zeversolar.ZeverSolarClient",
@@ -58,7 +70,15 @@ def mock_zeversolar_client(zeversolar_data: ZeverSolarData) -> Generator[MagicMo
         ),
     ):
         mock_client.return_value.get_data.return_value = zeversolar_data
-        yield mock_client.return_value
+        yield mock_client
+
+
+@pytest.fixture
+def mock_zeversolar_client(
+    mock_zeversolar_client_class: MagicMock,
+) -> MagicMock:
+    """Mock the ZeverSolar client instance."""
+    return mock_zeversolar_client_class.return_value
 
 
 @pytest.fixture
