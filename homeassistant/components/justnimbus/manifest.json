@@ -9,5 +9,6 @@
   "integration_type": "device",
   "iot_class": "local_push",
   "loggers": ["justnimbus"],
+  "quality_scale": "bronze",
   "requirements": ["justnimbus==0.8.0"]
 }
