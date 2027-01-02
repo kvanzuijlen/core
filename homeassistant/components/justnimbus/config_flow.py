@@ -11,6 +11,7 @@ from typing import Any, Final, override
 import justnimbus
 import probatio
 
+from homeassistant.components import dhcp
 from homeassistant.config_entries import (
     SOURCE_DHCP,
     SOURCE_IGNORE,
@@ -226,6 +227,16 @@ class JustNimbusConfigFlow(ConfigFlow, domain=DOMAIN):
             )
         self._abort_if_unique_id_configured(updates={CONF_HOST: host})
 
+    @callback
+    def _latest_dhcp_host(self, unique_id: str) -> str | None:
+        """Return the latest DHCP IP known for this MAC, if dhcp is loaded."""
+        if dhcp.DOMAIN not in self.hass.config.components:
+            return None
+        for info in dhcp.async_discovered_service_info(self.hass):
+            if format_mac(info.macaddress) == unique_id:
+                return _normalize_host(info.ip)
+        return None
+
     async def _async_host_resolves_to_ip(self, hostname: str, ip_address: str) -> bool:
         """Return True if hostname resolves to ip_address."""
         try:
@@ -259,7 +270,12 @@ class JustNimbusConfigFlow(ConfigFlow, domain=DOMAIN):
                 return
             for entry_id, entry_host in pending:
                 checked_hosts.add((entry_id, entry_host))
-                if await self._async_host_resolves_to_ip(entry_host, host):
+                if await self._async_host_resolves_to_ip(entry_host, host) and (
+                    (current := self.hass.config_entries.async_get_entry(entry_id))
+                    is not None
+                    and current.data.get(CONF_PORT) == DEFAULT_PORT
+                    and current.data.get(CONF_HOST) == entry_host
+                ):
                     raise AbortFlow("already_configured")
 
     @override
@@ -311,9 +327,13 @@ class JustNimbusConfigFlow(ConfigFlow, domain=DOMAIN):
                 return self.async_abort(reason=errors["base"])
 
             await self._async_abort_if_local_host_configured(host)
-            if latest_discoveries.get(unique_id) != marker:
+            latest_dhcp_host = self._latest_dhcp_host(unique_id)
+            if latest_discoveries.get(unique_id) != marker or (
+                latest_dhcp_host is not None and latest_dhcp_host != host
+            ):
                 return self.async_abort(reason="already_in_progress")
 
+            committed = True
             self._abort_if_unique_id_configured_with_host(unique_id, host)
 
             for flow in self._async_in_progress(
@@ -324,13 +344,17 @@ class JustNimbusConfigFlow(ConfigFlow, domain=DOMAIN):
 
             self._discovered_host = host
             self._discovered_unique_id = unique_id
-            committed = True
             return await self.async_step_discovery_confirm()
         finally:
             if not committed and latest_discoveries.get(unique_id) == marker:
-                if previous is not None and self._async_in_progress(
+                remaining = self._async_in_progress(
                     include_uninitialized=True,
                     match_context=dhcp_match,
+                )
+                if previous is not None and any(
+                    flow["context"].get("title_placeholders", {}).get("host")
+                    == previous[1]
+                    for flow in remaining
                 ):
                     latest_discoveries[unique_id] = previous
                 else:

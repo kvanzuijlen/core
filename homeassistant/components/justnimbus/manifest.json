@@ -1,6 +1,7 @@
 {
   "domain": "justnimbus",
   "name": "JustNimbus",
+  "after_dependencies": ["dhcp"],
   "categories": ["water"],
   "codeowners": ["@kvanzuijlen"],
   "config_flow": true,
