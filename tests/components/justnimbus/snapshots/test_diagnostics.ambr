@@ -1,0 +1,56 @@
+# serializer version: 1
+# name: test_cloud_entry_diagnostics
+  dict({
+    'connection_type': 'cloud',
+    'data': dict({
+      'api_version': '1.0.0',
+      'pump_pressure': 3.1,
+      'pump_type': 'Submersible',
+      'reservoir_capacity': 5000.0,
+      'reservoir_content': 3200.0,
+      'reservoir_temp': 11.5,
+      'system_flow': '0',
+      'system_last_update': '2026-12-30T12:00:00',
+      'water_saved': 12500.0,
+      'water_used': 15000.0,
+    }),
+    'entry_data': dict({
+      'client_id': '**REDACTED**',
+      'zip_code': '**REDACTED**',
+    }),
+  })
+# ---
+# name: test_local_entry_diagnostics
+  dict({
+    'connection_type': 'local',
+    'data': dict({
+      'overflow': False,
+      'pump_active': False,
+      'pump_starts_24h': 18,
+      'pump_starts_hour': 2,
+      'pump_starts_total': 4321,
+      'pump_total_minutes': 12345,
+      'system_error': 0,
+      'system_mode': 'Auto',
+      'system_status': 'OK',
+      'valve_in_active': False,
+      'valve_out_active': True,
+      'water_added_24h': 20.0,
+      'water_added_hour': 0.0,
+      'water_added_total': 3200.0,
+      'water_height': 1420,
+      'water_pressure': 3.2,
+      'water_temp': 11.8,
+      'water_used_24h': 145.0,
+      'water_used_hour': 12.5,
+      'water_used_total': 45210.5,
+      'water_volume': 2850,
+      'waterflow_in': 0.0,
+      'waterflow_out': 4.5,
+    }),
+    'entry_data': dict({
+      'host': '**REDACTED**',
+      'port': 1883,
+    }),
+  })
+# ---
