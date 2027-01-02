@@ -11,19 +11,27 @@ from typing import Any, Final, override
 import justnimbus
 import probatio
 
-from homeassistant.config_entries import SOURCE_REAUTH, ConfigFlow, ConfigFlowResult
+from homeassistant.config_entries import (
+    SOURCE_DHCP,
+    SOURCE_IGNORE,
+    SOURCE_REAUTH,
+    ConfigFlow,
+    ConfigFlowResult,
+)
 from homeassistant.const import (
     CONF_CLIENT_ID,
     CONF_HOST,
     CONF_PORT,
     MAX_LENGTH_STATE_STATE,
 )
+from homeassistant.core import callback
 from homeassistant.data_entry_flow import AbortFlow
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.device_registry import format_mac
 from homeassistant.helpers.service_info.dhcp import DhcpServiceInfo
 from homeassistant.helpers.typing import Undefined
 from homeassistant.util.hass_dict import HassKey
+from homeassistant.util.network import is_ip_address
 
 from .const import CONF_ZIP_CODE, DOMAIN
 from .coordinator import JustNimbusConfigEntry
@@ -76,13 +84,12 @@ def _local_entry_title(host: str) -> str:
     return f"JustNimbus ({host})"
 
 
-def _is_ip_address(host: str) -> bool:
-    """Return True if host is a literal IP address."""
-    try:
-        ipaddress.ip_address(host)
-    except ValueError:
-        return False
-    return True
+def _canonical_ip(ip_address: str) -> str:
+    """Return canonical IP string, unwrapping IPv4-mapped IPv6 addresses."""
+    address = ipaddress.ip_address(ip_address.split("%", 1)[0])
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped.compressed
+    return address.compressed
 
 
 class JustNimbusConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -91,6 +98,7 @@ class JustNimbusConfigFlow(ConfigFlow, domain=DOMAIN):
     VERSION = 1
 
     _discovered_host: str
+    _discovered_unique_id: str
 
     async def _async_validate_local(self, host: str, port: int) -> dict[str, str]:
         """Validate connectivity to a local JustNimbus MQTT broker."""
@@ -157,6 +165,8 @@ class JustNimbusConfigFlow(ConfigFlow, domain=DOMAIN):
                     == _local_entry_title(reconfigure_entry.data[CONF_HOST])
                     else reconfigure_entry.title
                 )
+                # Clear MAC unique_id when switching hosts so the old controller's
+                # DHCP announcements cannot overwrite the reconfigured host.
                 return self.async_update_reload_and_abort(
                     reconfigure_entry,
                     title=title,
@@ -180,6 +190,42 @@ class JustNimbusConfigFlow(ConfigFlow, domain=DOMAIN):
             errors=errors,
         )
 
+    @callback
+    @override
+    def async_remove(self) -> None:
+        """Clean up DHCP discovery tracking when no DHCP flows remain for this MAC."""
+        if (
+            self.source != SOURCE_DHCP
+            or self.unique_id is None
+            or (latest_discoveries := self.hass.data.get(_DHCP_LATEST_DISCOVERIES))
+            is None
+        ):
+            return
+        if not self._async_in_progress(
+            include_uninitialized=True,
+            match_context={"unique_id": self.unique_id, "source": SOURCE_DHCP},
+        ):
+            latest_discoveries.pop(self.unique_id, None)
+
+    @callback
+    def _abort_if_unique_id_configured_with_host(
+        self, unique_id: str, host: str
+    ) -> None:
+        """Abort if unique_id is configured, updating host and default title."""
+        entry = self.hass.config_entries.async_entry_for_domain_unique_id(
+            self.handler, unique_id
+        )
+        if entry is None:
+            return
+        if entry.source == SOURCE_IGNORE:
+            self._abort_if_unique_id_configured()
+        old_host = entry.data[CONF_HOST]
+        if old_host != host and entry.title == _local_entry_title(old_host):
+            self.hass.config_entries.async_update_entry(
+                entry, title=_local_entry_title(host)
+            )
+        self._abort_if_unique_id_configured(updates={CONF_HOST: host})
+
     async def _async_host_resolves_to_ip(self, hostname: str, ip_address: str) -> bool:
         """Return True if hostname resolves to ip_address."""
         try:
@@ -187,21 +233,26 @@ class JustNimbusConfigFlow(ConfigFlow, domain=DOMAIN):
                 infos = await self.hass.loop.getaddrinfo(
                     hostname, None, type=socket.SOCK_STREAM
                 )
-        except OSError, TimeoutError:
+        except (OSError, TimeoutError, UnicodeError) as err:
+            _LOGGER.debug(
+                "Failed to resolve %s during DHCP discovery: %s", hostname, err
+            )
             return False
 
-        return any(_normalize_host(str(info[4][0])) == ip_address for info in infos)
+        target_ip = _canonical_ip(ip_address)
+        return any(_canonical_ip(str(info[4][0])) == target_ip for info in infos)
 
     async def _async_abort_if_local_host_configured(self, host: str) -> None:
-        """Abort if a local entry is already configured for this IP or hostname."""
+        """Abort if a default-port local entry matches this IP directly or via DNS."""
         checked_hosts: set[tuple[str, str]] = set()
+        # Re-check until no new IP or hostname entries appeared during DNS awaits.
         while True:
             self._async_abort_entries_match({CONF_HOST: host, CONF_PORT: DEFAULT_PORT})
             pending = [
                 (entry.entry_id, entry_host)
                 for entry in self._async_current_entries(include_ignore=False)
                 if entry.data.get(CONF_PORT) == DEFAULT_PORT
-                and not _is_ip_address(entry_host := entry.data[CONF_HOST])
+                and not is_ip_address(entry_host := entry.data[CONF_HOST])
                 and (entry.entry_id, entry_host) not in checked_hosts
             ]
             if not pending:
@@ -217,45 +268,73 @@ class JustNimbusConfigFlow(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Handle DHCP discovery."""
         unique_id = format_mac(discovery_info.macaddress)
-        await self.async_set_unique_id(unique_id, raise_on_progress=False)
+        existing_entry = await self.async_set_unique_id(
+            unique_id, raise_on_progress=False
+        )
         host = _normalize_host(discovery_info.ip)
-        self._abort_if_unique_id_configured(updates={CONF_HOST: host})
+        dhcp_match = {"unique_id": unique_id, "source": SOURCE_DHCP}
+        in_progress = self._async_in_progress(
+            include_uninitialized=True,
+            match_context=dhcp_match,
+        )
+        if existing_entry is not None:
+            if in_progress:
+                latest_discoveries = self.hass.data.setdefault(
+                    _DHCP_LATEST_DISCOVERIES, {}
+                )
+                latest_discoveries[unique_id] = (next(_DHCP_SEQUENCE), host)
+            self._abort_if_unique_id_configured_with_host(unique_id, host)
 
         latest_discoveries = self.hass.data.setdefault(_DHCP_LATEST_DISCOVERIES, {})
         if (
-            self._async_in_progress(
-                include_uninitialized=True,
-                match_context={"unique_id": unique_id},
+            any(
+                flow["context"].get("title_placeholders", {}).get("host") == host
+                for flow in in_progress
             )
             and (latest := latest_discoveries.get(unique_id)) is not None
             and latest[1] == host
         ):
             return self.async_abort(reason="already_in_progress")
 
+        previous = latest_discoveries.get(unique_id)
         sequence = next(_DHCP_SEQUENCE)
-        latest_discoveries[unique_id] = (sequence, host)
+        marker = (sequence, host)
+        latest_discoveries[unique_id] = marker
         self.context["title_placeholders"] = {"host": host}
-        await self._async_abort_if_local_host_configured(host)
 
-        errors = await self._async_validate_local(host, DEFAULT_PORT)
-        if errors:
-            return self.async_abort(reason=errors["base"])
+        committed = False
+        try:
+            await self._async_abort_if_local_host_configured(host)
 
-        await self._async_abort_if_local_host_configured(host)
-        if latest_discoveries.get(unique_id) != (sequence, host):
-            return self.async_abort(reason="already_in_progress")
+            errors = await self._async_validate_local(host, DEFAULT_PORT)
+            if errors:
+                return self.async_abort(reason=errors["base"])
 
-        self._abort_if_unique_id_configured(updates={CONF_HOST: host})
+            await self._async_abort_if_local_host_configured(host)
+            if latest_discoveries.get(unique_id) != marker:
+                return self.async_abort(reason="already_in_progress")
 
-        for flow in self._async_in_progress(
-            include_uninitialized=True,
-            match_context={"unique_id": unique_id},
-        ):
-            self.hass.config_entries.flow.async_abort(flow["flow_id"])
+            self._abort_if_unique_id_configured_with_host(unique_id, host)
 
-        self._discovered_host = host
+            for flow in self._async_in_progress(
+                include_uninitialized=True,
+                match_context=dhcp_match,
+            ):
+                self.hass.config_entries.flow.async_abort(flow["flow_id"])
 
-        return await self.async_step_discovery_confirm()
+            self._discovered_host = host
+            self._discovered_unique_id = unique_id
+            committed = True
+            return await self.async_step_discovery_confirm()
+        finally:
+            if not committed and latest_discoveries.get(unique_id) == marker:
+                if previous is not None and self._async_in_progress(
+                    include_uninitialized=True,
+                    match_context=dhcp_match,
+                ):
+                    latest_discoveries[unique_id] = previous
+                else:
+                    latest_discoveries.pop(unique_id, None)
 
     async def async_step_discovery_confirm(
         self, user_input: dict[str, Any] | None = None
@@ -263,8 +342,10 @@ class JustNimbusConfigFlow(ConfigFlow, domain=DOMAIN):
         """Confirm DHCP discovery."""
         if user_input is not None:
             await self._async_abort_if_local_host_configured(self._discovered_host)
-            self._abort_if_unique_id_configured(
-                updates={CONF_HOST: self._discovered_host}
+            # Fail fast if a newer DHCP discovery removed this flow during DNS.
+            self.hass.config_entries.flow.async_get(self.flow_id)
+            self._abort_if_unique_id_configured_with_host(
+                self._discovered_unique_id, self._discovered_host
             )
             return self.async_create_entry(
                 title=_local_entry_title(self._discovered_host),
