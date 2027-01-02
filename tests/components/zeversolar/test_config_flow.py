@@ -13,6 +13,7 @@ from zeversolar.exceptions import (
 
 from homeassistant import config_entries
 from homeassistant.components.zeversolar.const import DOMAIN
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.const import CONF_HOST
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
@@ -202,6 +203,7 @@ async def test_reconfigure(
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reconfigure_successful"
     assert config_entry.data == {CONF_HOST: "192.168.1.99"}
+    assert config_entry.state is ConfigEntryState.LOADED
     mock_zeversolar_client_class.assert_called_once_with(host="192.168.1.99")
     assert len(mock_setup_entry.mock_calls) == 1
 
